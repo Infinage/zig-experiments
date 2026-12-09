@@ -1,142 +1,120 @@
 const std = @import("std");
-const linux = std.os.linux;
+const posix = std.posix;
 
 const ConnectionType = enum { TCP, UDP };
 
-var stopped: std.atomic.Value(bool) = .init(false);
+pub fn main(init: std.process.Init) !u8 {
+    // If no port provided (port=<port> ./echo), assume default port as 7
+    const portStr = init.minimal.environ.getPosix("port") orelse "7";
+    const port = try std.fmt.parseInt(u16, portStr, 10);
 
-fn handleSignal(_: linux.SIG) callconv(.c) void {
-    stopped.store(true, .seq_cst);
-}
-
-fn checked(retCode: usize, fnName: []const u8) !usize {
-    const err = linux.errno(retCode);
-    if (err != .SUCCESS) {
-        std.debug.print("syscall fail: {s} [caller: {s}]\n", .{ @tagName(err), fnName });
-        return error.SyscallFailed;
-    }
-    return retCode;
-}
-
-fn handleTCPClient(io: std.Io, client: linux.fd_t) void {
-    defer _ = linux.close(client);
-    var buf: [256]u8 = undefined;
-    while (true) {
-        // Check for cancelation from main thread (checkpt - 1)
-        io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch return;
-
-        @memset(&buf, 0); // clear buffer before reading
-        const readRetCode = linux.read(client, &buf, buf.len);
-
-        // Check for cancelation from main thread (checkpt - 2)
-        io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch return;
-
-        if (readRetCode <= 0) break;
-        const writeRetCode = linux.write(client, &buf, @intCast(readRetCode));
-        _ = checked(writeRetCode, @src().fn_name ++ "::WRITE") catch {};
-    }
-}
-
-pub fn main(init: std.process.Init) !void {
-    const portStr = init.minimal.environ.getAlloc(init.gpa, "port") 
-    catch |err| switch (err) {
-        error.EnvironmentVariableMissing => null,
-        else => return err,
-    };
-    defer if (portStr) |s| init.gpa.free(s);
-    const port = try std.fmt.parseInt(u16, portStr orelse "7", 10);
-
+    var mode = ConnectionType.TCP;
     var iter = init.minimal.args.iterate();
-    _ = iter.skip();
-    const mode =
-        if (iter.next()) |arg|
-            if (std.mem.eql(u8, arg, "-tcp")) ConnectionType.TCP else ConnectionType.UDP
-        else ConnectionType.TCP;
-
-    // Create socket file descriptor
-    const socketType: u32 = if (mode == .TCP) linux.SOCK.STREAM else linux.SOCK.DGRAM;
-    const serverFd: linux.fd_t = @intCast(
-        try checked(linux.socket(linux.AF.INET, socketType, 0), @src().fn_name));
-
-    // Set socket opt reuse addr
-    _ = try checked(linux.setsockopt(serverFd, linux.SOL.SOCKET, 
-        linux.SO.REUSEADDR, &[_]u8{1}, @sizeOf(u32)), @src().fn_name);
-
-    const sockaddr = linux.sockaddr.in{
-        .family = linux.AF.INET,
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = std.mem.nativeToBig(u32, 0x7f000001),
-    };
-
-    _ = try checked(
-        linux.bind(serverFd, @ptrCast(&sockaddr), @sizeOf(@TypeOf(sockaddr))), 
-        @src().fn_name);
-
-    // Setup interupt handler to set 'stopped' atomic variable
-    const action = linux.Sigaction{
-        .flags = 0,
-        .mask = linux.sigemptyset(),
-        .handler = .{ .handler = handleSignal },
-    };
-    _ = linux.sigaction(.INT, &action, null);
-
-    // Start loop
-    if (mode == .TCP) {
-        try tcpLoop(init.gpa, init.io, serverFd);
-    } else {
-        try udpLoop(serverFd);
-    }
-}
-
-fn tcpLoop(gpa: std.mem.Allocator, io: std.Io, serverFd: linux.fd_t) !void {
-    defer _ = linux.close(serverFd);
-
-    var clients: std.ArrayList(linux.fd_t) = .empty;
-    defer clients.deinit(gpa);
-
-    var group: std.Io.Group = .init;
-    defer group.cancel(io);
-
-    // Mark serverfd to be recvable
-    _ = try checked(linux.listen(serverFd, 8), @src().fn_name);
-
-    while (!stopped.load(.seq_cst)) {
-        const retCode = linux.accept(serverFd, null, null);
-        if (linux.errno(retCode) != .SUCCESS) {
-            if (stopped.load(.seq_cst)) break else return error.SyscallFailed;
+    _ = iter.skip(); // 1st arg is binary name
+    const arg = iter.next();
+    if (arg) |a| {
+        if (std.mem.eql(u8, a, "-u") or std.mem.eql(u8, a, "--udp")) {
+            mode = ConnectionType.UDP;
+        } else {
+            std.debug.print("Usage: [port=<port>] ./echo [-u|--udp]\n", .{});
+            return 1;
         }
-        const client: linux.fd_t = @intCast(retCode);
-        try clients.append(gpa, client);
-        group.async(io, handleTCPClient, .{ io, client });
     }
 
-    // Force close server and the clients
-    _ = linux.close(serverFd);
-    for (clients.items) |client| {
-        _ = linux.shutdown(client, linux.SHUT.RDWR);
+    // Setup a signalfd to intercept '^C's and stop server
+    var mask: posix.sigset_t = posix.sigemptyset();
+    posix.sigaddset(&mask, .INT);
+    _ = posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
+    const rc = try posix.signalfd(-1, &mask, 0);
+    if (posix.errno(rc) != .SUCCESS) return error.SignalHandlerFail;
+    const sig_fd: posix.fd_t = @intCast(rc);
+    defer _ = posix.system.close(sig_fd);
+
+    const ipAddr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+
+    switch (mode) {
+        .TCP => {
+            var server = ipAddr.listen(init.io, .{ .reuse_address = true }) 
+            catch |err|  switch (err) {
+                error.AccessDenied => { 
+                    std.debug.print("Port {} requires admin, " ++ 
+                        "try `port=<port> ./echo instead`\n", .{port});
+                    return 1;
+                },
+                else => return err,
+            };
+            defer server.deinit(init.io);
+
+            // Server socket is blocking, but we can poll before we 'accept'
+            var pollFds = [_]posix.pollfd{
+                .{.fd = sig_fd, .events = posix.POLL.IN, .revents = 0 },
+                .{.fd = server.socket.handle, .events = posix.POLL.IN, .revents = 0 },
+            };
+
+            // Maximum concurent connections allowed in TCP mode
+            // Can handle so many more by going fully async
+            var sem: std.Io.Semaphore = .{ .permits = 8 };
+
+            var group: std.Io.Group = .init;
+            defer group.cancel(init.io);
+
+            // Loop until interupt or server crashes in trying to accept a con
+            while (true) {
+                _ = try posix.poll(&pollFds, -1);
+                if (pollFds[0].revents & posix.POLL.IN != 0) break; 
+                if (pollFds[1].revents & posix.POLL.IN != 0) {
+                    try sem.wait(init.io); // one less worker
+                    errdefer sem.post(init.io);
+                    const client = try server.accept(init.io);
+                    group.async(init.io, handleTCPClient, .{init.io, client, &sem});
+                }
+            }
+        },
+
+        .UDP => {
+            var server = try ipAddr.bind(init.io, .{.mode = .dgram, .protocol = .udp });
+            defer server.close(init.io);
+
+            // Much simpler flow here, listen for interupts or incoming on server
+            // UDP is stateless, server received object already contains address 
+            // to send back on.
+            var pollFds = [_]posix.pollfd{
+                .{.fd = sig_fd, .events = posix.POLL.IN, .revents = 0},
+                .{.fd = server.handle, .events = posix.POLL.IN, .revents = 0},
+            };
+
+            var buf: [256]u8 = undefined;
+            while (true) {
+                _ = try posix.poll(&pollFds, -1);
+                if (pollFds[0].revents & posix.POLL.IN != 0) break;
+                if (pollFds[1].revents & posix.POLL.IN != 0) {
+                    const inc = try server.receive(init.io, &buf);
+                    try server.send(init.io, &inc.from, inc.data);
+                }
+            }
+        },
     }
+
+    return 0;
 }
 
-fn udpLoop(serverFd: linux.fd_t) !void {
-    defer _ = linux.close(serverFd); 
+fn handleTCPClient(io: std.Io, accepted: std.Io.net.Stream, sem: *std.Io.Semaphore) void {
+    defer sem.post(io); // Post worker as available
 
-    while (!stopped.load(.seq_cst)) {
-        var buf: [256]u8 = undefined;
-        @memset(&buf, 0);
+    var client = accepted;
+    defer client.close(io);
 
-        var sockaddr: linux.sockaddr.in = undefined;
-        var len: u32  = @sizeOf(linux.sockaddr.in);
+    var rbuf: [256]u8 = undefined;
+    var reader = client.reader(io, &rbuf);
 
-        const readRetCode = linux.recvfrom(serverFd, &buf, buf.len, 0, 
-            @ptrCast(&sockaddr), &len);
-        if (stopped.load(.seq_cst)) break; // checkpt - 1
-        _ = checked(readRetCode, @src().fn_name ++ "::READ") catch continue;
+    var wbuf: [256]u8 = undefined;
+    var writer = client.writer(io, &wbuf);
 
-        if (readRetCode <= 0) continue;
-
-        const writeRetCode = linux.sendto(serverFd, buf[0..readRetCode].ptr, 
-                readRetCode, 0, @ptrCast(&sockaddr), len);
-        if (stopped.load(.seq_cst)) break; // checkpt - 2
-        _ = checked(writeRetCode, @src().fn_name ++ "::WRITE") catch continue;
+    // Group async is stringent on return types, so we handle 
+    // it simply by breaking out.
+    while (true) {
+        io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch break;
+        _ = reader.interface.stream(&writer.interface, .unlimited) catch break;
+        writer.interface.flush() catch break;
     }
 }
