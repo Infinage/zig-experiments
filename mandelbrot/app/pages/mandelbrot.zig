@@ -3,13 +3,31 @@ const zx = @import("zx");
 const web = zx.client.web;
 const js = zx.client.js;
 
+const optimize_level = @import("builtin").optimize;
+
 fn check(x: f64, y: f64, iterations: usize) usize {
-    const C: std.math.Complex(f64) = .init(x, y);
-    var Z = C;
-    return for (0..iterations) |iter| {
-        if (Z.squaredMagnitude() >= 4.0) break iter;
-        Z = Z.mul(Z).add(C);
-    } else iterations;
+    {
+        // Main cardioid test
+        const t = x - 0.25;
+        const q = (t * t) + (y * y);
+        if (q * (q + x) < 0.25 * y * y) return iterations;
+    }
+
+    {
+        // Period-2 bulb test
+        if ((x + 1.0) * (x + 1.0) + y * y < 0.0625)
+            return iterations;
+    }
+
+    {
+        // Regular
+        const C: std.math.Complex(f64) = .init(x, y);
+        var Z = C;
+        return for (0..iterations) |iter| {
+            if (Z.squaredMagnitude() >= 4.0) break iter;
+            Z = Z.mul(Z).add(C);
+        } else iterations;
+    }
 }
 
 /// Asserts that between.@"0" < between.@"1"
@@ -61,6 +79,12 @@ pub const Client = struct {
     var scaled_y_start = min_scaled_y; 
     var scaled_y_end = max_scaled_y;
 
+    var mouse_pressed: bool = false;
+    var mouse_pos: struct {x: i32, y: i32} = undefined;
+    var mouse_down_cb: js.Callback = undefined;
+    var mouse_up_cb: js.Callback = undefined;
+    var mouse_move_cb: js.Callback = undefined;
+
     pub fn attach(allocator: std.mem.Allocator, io: std.Io) void {
         alloc = allocator;
         component_io = io;
@@ -74,6 +98,15 @@ pub const Client = struct {
 
         canvas.?.removeEventListener("wheel", wheel_cb, null);
         wheel_cb.release();
+
+        canvas.?.removeEventListener("mouseup", mouse_up_cb, null);
+        mouse_up_cb.release();
+
+        canvas.?.removeEventListener("mousedown", mouse_down_cb, null);
+        mouse_down_cb.release();
+
+        canvas.?.removeEventListener("mousemove", mouse_move_cb, null);
+        mouse_move_cb.release();
 
         ctx.?.deinit();
         canvas.?.deinit();
@@ -99,6 +132,15 @@ pub const Client = struct {
 
         wheel_cb = .fromFn(onWheel, .{});
         canvas.?.addEventListener("wheel", wheel_cb, null);
+
+        mouse_up_cb = .fromFn(onMouseUp, .{});
+        canvas.?.addEventListener("mouseup", mouse_up_cb, null);
+
+        mouse_down_cb = .fromFn(onMouseDown, .{});
+        canvas.?.addEventListener("mousedown", mouse_down_cb, null);
+
+        mouse_move_cb = .fromFn(onMouseMove, .{});
+        canvas.?.addEventListener("mousemove", mouse_move_cb, null);
     }
 
     fn onResize(_: []const js.Value) void {
@@ -136,6 +178,9 @@ pub const Client = struct {
         const dx = @min((scaled_x_end - scaled_x_start) * factor, 
             max_scaled_x - min_scaled_x); // Don't zoom out beyond consts
 
+        // Prevent zoom in beyond a level
+        if ((dy < 1e-14 or dx < 1e-14) and factor < 1) return;
+
         // As we zoom in/out we ensure that the start / end remains within consts defined.
         scaled_x_start = @min(@max(min_scaled_x, mx_nerfed - (dx / 2)), max_scaled_x - dx);
         scaled_y_start = @min(@max(min_scaled_y, my_nerfed - (dy / 2)), max_scaled_y - dy);
@@ -145,6 +190,56 @@ pub const Client = struct {
         draw(); // Redraw the canvas
     }
 
+    fn onMouseUp(_: []const js.Value) void { 
+        mouse_pressed = false; 
+        const cl = canvas.?.classList();
+        defer cl.deinit();
+        cl.remove(.{"pressed"});
+    }
+
+    fn onMouseDown(args: []const js.Value) void { 
+        if (args.len == 0) return;
+        const evt: web.MouseEvent = .{ .h = args[0] };
+        defer evt.deinit();
+
+        mouse_pos = .{.x = evt.clientX(), .y = evt.clientY()};
+        mouse_pressed = true;
+        const cl = canvas.?.classList();
+        defer cl.deinit();
+        cl.add(.{"pressed"});
+    }
+
+    fn onMouseMove(args: []const js.Value) void {
+        if (!mouse_pressed or args.len == 0) return;
+
+        const evt: web.MouseEvent = .{ .h = args[0] };
+        defer evt.deinit();
+
+        const target = evt.target().?.as(web.HTMLElement);
+        defer target.deinit();
+
+        const width = scaled_x_end - scaled_x_start;
+        const height = scaled_y_end - scaled_y_start;
+
+        const dx: f64 = @floatFromInt(evt.clientX() - mouse_pos.x);
+        const dy: f64 = @floatFromInt(evt.clientY() - mouse_pos.y);
+
+        const dx_scaled = dx / @as(f64, @floatFromInt(target.clientWidth())) * width;
+        const dy_scaled = dy / @as(f64, @floatFromInt(target.clientHeight())) * height;
+
+        scaled_x_start = @min(@max(scaled_x_start - dx_scaled, min_scaled_x), max_scaled_x - width);
+        scaled_x_end = scaled_x_start + width;
+        scaled_y_start = @min(@max(scaled_y_start - dy_scaled, min_scaled_y), max_scaled_y - height);
+        scaled_y_end = scaled_y_start + height;
+
+        if (optimize_level == .debug) {
+            std.log.info("Updated boundary: X({}, {}), Y({}, {})", 
+                .{scaled_x_start, scaled_x_end, scaled_y_start, scaled_y_end});
+        }
+
+        draw(); // redraw the canvas
+    }
+
     fn resize() void {
         cancelDraw(); // Cancel any draw in progress
         const height: u32 = @intCast(web.window().innerHeight());
@@ -152,7 +247,9 @@ pub const Client = struct {
         canvas.?.setHeight(height);
         canvas.?.setWidth(width);
         img_buf = alloc.realloc(img_buf, 4 * height * width) catch @panic("OOM");
-        std.log.info("Canvas resized: {}, {}", .{height, width});
+        if (optimize_level == .debug) {
+            std.log.info("Canvas resized: {}, {}", .{height, width});
+        }
     }
 
     fn cancelDraw() void {
@@ -196,8 +293,11 @@ pub const Client = struct {
                 ctx.?.putImageData(img, 0, 0);
 
                 // Log the time taken
-                const after = std.Io.Clock.Timestamp.untilNow(before, component_io);
-                std.log.info("Compute finished in {} seconds", .{after.raw.toSeconds()});
+                if (optimize_level == .debug) {
+                    const after = std.Io.Clock.Timestamp.untilNow(before, component_io);
+                    const elapsed = after.raw.toSeconds();
+                    std.log.info("Compute finished in {} seconds", .{elapsed});
+                }
             }
         };
 
