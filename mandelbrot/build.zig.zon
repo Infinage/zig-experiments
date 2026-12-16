@@ -1,0 +1,13 @@
+.{
+    .name = .mandelbrot,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ziex = .{
+            .url = "git+https://github.com/ziex-dev/ziex#187d833cf411b5a54f7ecbcc1ce59bc8396e20fd",
+            .hash = "ziex-0.2.0-dev-Z3YcvepnTQGTKJG9tlvcGaGJEhlUFimY1TcEfBhIMBs5",
+        },
+    },
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .fingerprint = 0x41bfed70e0403704,
+}

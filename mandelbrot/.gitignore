@@ -1,0 +1,4 @@
+zig-pkg
+.direnv
+.zig-cache
+zig-out

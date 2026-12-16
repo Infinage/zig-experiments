@@ -1,0 +1,24 @@
+const std = @import("std");
+const zx = @import("zx");
+
+const mb_client = @import("mandelbrot.zig").Client;
+
+pub fn Page(page: zx.Page) zx.Component {
+    return (
+        <html @allocator={page.arena}>
+            // ZX inserts tags into head so mandatory
+            <head>
+                <link href="/assets/style.css" rel="stylesheet" />
+            </head>
+            <body>
+                <MandelbrotCanvas @client />
+            </body>
+        </html>
+    );
+}
+
+pub fn MandelbrotCanvas(allocator: zx.Allocator, io: std.Io, hooks: *zx.Hooks) zx.Component {
+    hooks.onUnmount(mb_client.unmount);
+    if (zx.platform.role == .client) mb_client.attach(allocator, io);
+    return (<canvas @{allocator} ></canvas>);
+}
