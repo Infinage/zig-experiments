@@ -9,6 +9,14 @@ pub fn Page(page: zx.Page) zx.Component {
             // ZX inserts tags into head so mandatory
             <head>
                 <link href="/assets/style.css" rel="stylesheet" />
+                <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
+                {
+                    if (@import("builtin").optimize == .debug)
+                        (<>
+                            <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
+                            <script>eruda.init();</script>
+                        </>)
+                }
             </head>
             <body>
                 <MandelbrotCanvas @client />

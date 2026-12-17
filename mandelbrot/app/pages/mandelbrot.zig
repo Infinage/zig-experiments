@@ -79,11 +79,12 @@ pub const Client = struct {
     var scaled_y_start = min_scaled_y; 
     var scaled_y_end = max_scaled_y;
 
-    var mouse_pressed: bool = false;
-    var mouse_pos: struct {x: i32, y: i32} = undefined;
-    var mouse_down_cb: js.Callback = undefined;
-    var mouse_up_cb: js.Callback = undefined;
-    var mouse_move_cb: js.Callback = undefined;
+    // Register a max of 2 fingers pressed
+    var pointer_events = [2]?struct{id: i32, x: i32, y: i32} {null, null};
+    var pointer_down_cb: js.Callback = undefined;
+    var pointer_move_cb: js.Callback = undefined;
+    var pointer_up_cb: js.Callback = undefined;
+    var pointer_prev_diff: ?f32 = null;
 
     pub fn attach(allocator: std.mem.Allocator, io: std.Io) void {
         alloc = allocator;
@@ -96,17 +97,16 @@ pub const Client = struct {
         web.window().removeEventListener("resize", resize_cb, null);
         resize_cb.release();
 
-        canvas.?.removeEventListener("wheel", wheel_cb, null);
-        wheel_cb.release();
-
-        canvas.?.removeEventListener("mouseup", mouse_up_cb, null);
-        mouse_up_cb.release();
-
-        canvas.?.removeEventListener("mousedown", mouse_down_cb, null);
-        mouse_down_cb.release();
-
-        canvas.?.removeEventListener("mousemove", mouse_move_cb, null);
-        mouse_move_cb.release();
+        // Remove event listeners attached to canvas
+        canvas.?.removeEventListener("pointerdown", pointer_down_cb, null);
+        canvas.?.removeEventListener("pointermove", pointer_move_cb, null);
+        canvas.?.removeEventListener("pointerup", pointer_up_cb, null);
+        canvas.?.removeEventListener("pointercancel", pointer_up_cb, null);
+        canvas.?.removeEventListener("pointerout", pointer_up_cb, null);
+        canvas.?.removeEventListener("pointerleave", pointer_up_cb, null);
+        pointer_down_cb.release();
+        pointer_move_cb.release();
+        pointer_up_cb.release();
 
         ctx.?.deinit();
         canvas.?.deinit();
@@ -133,14 +133,17 @@ pub const Client = struct {
         wheel_cb = .fromFn(onWheel, .{});
         canvas.?.addEventListener("wheel", wheel_cb, null);
 
-        mouse_up_cb = .fromFn(onMouseUp, .{});
-        canvas.?.addEventListener("mouseup", mouse_up_cb, null);
+        pointer_down_cb = .fromFn(onPointerDown, .{});
+        canvas.?.addEventListener("pointerdown", pointer_down_cb, null);
 
-        mouse_down_cb = .fromFn(onMouseDown, .{});
-        canvas.?.addEventListener("mousedown", mouse_down_cb, null);
+        pointer_move_cb = .fromFn(onPointerMove, .{});
+        canvas.?.addEventListener("pointermove", pointer_move_cb, null);
 
-        mouse_move_cb = .fromFn(onMouseMove, .{});
-        canvas.?.addEventListener("mousemove", mouse_move_cb, null);
+        pointer_up_cb = .fromFn(onPointerUp, .{});
+        canvas.?.addEventListener("pointerup", pointer_up_cb, null);
+        canvas.?.addEventListener("pointercancel", pointer_up_cb, null);
+        canvas.?.addEventListener("pointerout", pointer_up_cb, null);
+        canvas.?.addEventListener("pointerleave", pointer_up_cb, null);
     }
 
     fn onResize(_: []const js.Value) void {
@@ -148,22 +151,16 @@ pub const Client = struct {
         draw();
     }
 
-    fn onWheel(args: []const js.Value) void {
-        if (args.len == 0) return;
-        const evt: web.WheelEvent = .{ .h = args[0] };
-
-        evt.preventDefault();
-        const target = evt.target().?.as(web.HTMLElement);
-        defer target.deinit();
-
+    /// Only modifies the dimensions, need to seperately call draw()
+    fn zoom(ptr_x: i32, ptr_y: i32, target_h: i32, target_w: i32, zoom_in: bool) void {
         // Center of the current target dimensions
         const cx = (scaled_x_end + scaled_x_start) / 2;
         const cy = (scaled_y_end + scaled_y_start) / 2;
 
         // Figure out where the mouse was pointing at (relative to translated coordinates)
-        const mx = scale(f64, @intCast(evt.clientX()), @intCast(target.clientWidth()), 
+        const mx = scale(f64, @intCast(ptr_x), @intCast(target_w), 
             .{scaled_x_start, scaled_x_end});
-        const my = scale(f64, @intCast(evt.clientY()), @intCast(target.clientHeight()), 
+        const my = scale(f64, @intCast(ptr_y), @intCast(target_h), 
             .{scaled_y_start, scaled_y_end});
 
         // Directly centering to the mouse cursor makes the scroll jumpy
@@ -172,7 +169,7 @@ pub const Client = struct {
 
         // Calculate the new x deltas and y deltas - we will use 
         // this to determine the start / end positions.
-        const factor: f64 = if (evt.deltaY() < 0) 0.9 else 1.1;
+        const factor: f64 = if (zoom_in) 0.9 else 1.1;
         const dy = @min((scaled_y_end - scaled_y_start) * factor, 
             max_scaled_y - min_scaled_y); // Don't zoom out beyond consts
         const dx = @min((scaled_x_end - scaled_x_start) * factor, 
@@ -186,34 +183,90 @@ pub const Client = struct {
         scaled_y_start = @min(@max(min_scaled_y, my_nerfed - (dy / 2)), max_scaled_y - dy);
         scaled_x_end = scaled_x_start + dx;
         scaled_y_end = scaled_y_start + dy;
+    }
+
+    fn onWheel(args: []const js.Value) void {
+        const evt: web.WheelEvent = .{ .h = args[0] };
+        defer evt.deinit();
+
+        evt.preventDefault();
+        const target = evt.target().?.as(web.HTMLElement);
+        defer target.deinit();
+
+        zoom(evt.clientX(), evt.clientY(), target.clientHeight(), 
+            target.clientWidth(), evt.deltaY() < 0);
 
         draw(); // Redraw the canvas
     }
 
-    fn onMouseUp(_: []const js.Value) void { 
-        mouse_pressed = false; 
+    fn onPointerUp(args: []const js.Value) void { 
+        const evt: web.PointerEvent = .{.h = args[0]};
+        defer evt.deinit();
+
+        const ptr_id = evt.pointerId();
+        if (pointer_events[0] != null and pointer_events[0].?.id == ptr_id) {
+            pointer_events[0] = null;
+        } else if (pointer_events[1] != null and pointer_events[1].?.id == ptr_id) {
+            pointer_events[1] = null;
+        }
+
+        if (optimize_level == .debug) {
+            std.log.info("Tap out: {any}", .{pointer_events});
+        }
+
         const cl = canvas.?.classList();
         defer cl.deinit();
         cl.remove(.{"pressed"});
     }
 
-    fn onMouseDown(args: []const js.Value) void { 
-        if (args.len == 0) return;
-        const evt: web.MouseEvent = .{ .h = args[0] };
+    fn calcPointerDiff(x1: i32, y1: i32, x2: i32, y2: i32) f32 {
+        return std.math.hypot(
+            @as(f32, @floatFromInt(x1 - x2)), 
+            @as(f32, @floatFromInt(y1 - y2)), 
+        );
+    }
+
+    fn onPointerDown(args: []const js.Value) void { 
+        const evt: web.PointerEvent = .{ .h = args[0] };
         defer evt.deinit();
 
-        mouse_pos = .{.x = evt.clientX(), .y = evt.clientY()};
-        mouse_pressed = true;
+        if (pointer_events[0] != null and pointer_events[1] != null) {
+            if (optimize_level == .debug)
+                std.log.info("Ignoring pointer event (buffer full)", .{});
+            return;
+        }
+
+        pointer_events[if (pointer_events[0] == null) 0 else 1] = 
+            .{.id = evt.pointerId(), .x = evt.clientX(), .y = evt.clientY()};
+
+        if (pointer_events[0] != null and pointer_events[1] != null) {
+            const ptr1 = pointer_events[0].?;
+            const ptr2 = pointer_events[1].?;
+            pointer_prev_diff = calcPointerDiff(ptr1.x, ptr1.y, ptr2.x, ptr2.y);
+        }
+
+        if (optimize_level == .debug) {
+            std.log.info("Tap on: {any}", .{pointer_events});
+        }
+
         const cl = canvas.?.classList();
         defer cl.deinit();
         cl.add(.{"pressed"});
     }
 
-    fn onMouseMove(args: []const js.Value) void {
-        if (!mouse_pressed or args.len == 0) return;
-
-        const evt: web.MouseEvent = .{ .h = args[0] };
+    fn onPointerMove(args: []const js.Value) void {
+        const evt: web.PointerEvent = .{ .h = args[0] };
         defer evt.deinit();
+
+        // Nothing pressed yet, can ignore
+        if (pointer_events[0] == null and pointer_events[1] == null) {
+            return;
+        }
+
+        // Prevent it from bubbling to parent and 
+        // disable default behaviour
+        evt.preventDefault();
+        evt.stopPropagation();
 
         const target = evt.target().?.as(web.HTMLElement);
         defer target.deinit();
@@ -221,27 +274,62 @@ pub const Client = struct {
         const width = scaled_x_end - scaled_x_start;
         const height = scaled_y_end - scaled_y_start;
 
-        const dx: f64 = @floatFromInt(evt.clientX() - mouse_pos.x);
-        const dy: f64 = @floatFromInt(evt.clientY() - mouse_pos.y);
+        // Both pointers pressed - handle ZOOM
+        // MOZ docs: /docs/Web/API/Pointer_events/Pinch_zoom_gestures
+        if (pointer_events[0] != null and pointer_events[1] != null) {
+            // Find the event on cache and update with curr 
+            const idx: usize = if (pointer_events[0].?.id == evt.pointerId()) 0 else 1;
+            pointer_events[idx] = .{.id = evt.pointerId(), .x = evt.clientX(), 
+                .y = evt.clientY()};
 
-        const dx_scaled = dx / @as(f64, @floatFromInt(target.clientWidth())) * width;
-        const dy_scaled = dy / @as(f64, @floatFromInt(target.clientHeight())) * height;
+            const curr_diff = blk: {
+                const ptr1 = pointer_events[0].?;
+                const ptr2 = pointer_events[1].?;
+                break :blk calcPointerDiff(ptr1.x, ptr1.y, ptr2.x, ptr2.y);
+            };
 
-        scaled_x_start = @min(@max(scaled_x_start - dx_scaled, min_scaled_x), max_scaled_x - width);
-        scaled_x_end = scaled_x_start + width;
-        scaled_y_start = @min(@max(scaled_y_start - dy_scaled, min_scaled_y), max_scaled_y - height);
-        scaled_y_end = scaled_y_start + height;
+            const mid_x = @divTrunc(pointer_events[0].?.x + pointer_events[1].?.x, 2);
+            const mid_y = @divTrunc(pointer_events[0].?.y + pointer_events[1].?.y, 2);
+            if (@abs(curr_diff - pointer_prev_diff.?) > 1) {
+                zoom(mid_x, mid_y, target.clientHeight(), target.clientWidth(), 
+                    curr_diff > pointer_prev_diff.?);
 
-        if (optimize_level == .debug) {
-            std.log.info("Updated boundary: X({}, {}), Y({}, {})", 
-                .{scaled_x_start, scaled_x_end, scaled_y_start, scaled_y_end});
+                if (optimize_level == .debug) {
+                    std.log.info("ZOOM {s} [{?}, {}] at ({}, {}) - {any}", .{
+                        if (curr_diff > pointer_prev_diff.?) "IN" else "OUT", 
+                        pointer_prev_diff, curr_diff, mid_x, mid_y, pointer_events
+                    });
+                }
+            }
+
+            pointer_prev_diff = curr_diff;
         }
+
+        // Single pointer pressed - handle PAN
+        else {
+            const prev_pos = pointer_events[0] orelse pointer_events[1].?;
+            const dx: f64 = @floatFromInt(evt.clientX() - prev_pos.x);
+            const dy: f64 = @floatFromInt(evt.clientY() - prev_pos.y);
+
+            const dx_scaled = dx / @as(f64, @floatFromInt(target.clientWidth())) * width;
+            const dy_scaled = dy / @as(f64, @floatFromInt(target.clientHeight())) * height;
+
+            scaled_x_start = @min(@max(scaled_x_start - dx_scaled, min_scaled_x), max_scaled_x - width);
+            scaled_x_end = scaled_x_start + width;
+            scaled_y_start = @min(@max(scaled_y_start - dy_scaled, min_scaled_y), max_scaled_y - height);
+            scaled_y_end = scaled_y_start + height;
+
+            if (optimize_level == .debug) {
+                std.log.info("Updated boundary: X({}, {}), Y({}, {})", 
+                    .{scaled_x_start, scaled_x_end, scaled_y_start, scaled_y_end});
+            }
+        } 
 
         draw(); // redraw the canvas
     }
 
+    /// Only modifies the dimensions, must can draw seperately
     fn resize() void {
-        cancelDraw(); // Cancel any draw in progress
         const height: u32 = @intCast(web.window().innerHeight());
         const width: u32 = @intCast(web.window().innerWidth());
         canvas.?.setHeight(height);

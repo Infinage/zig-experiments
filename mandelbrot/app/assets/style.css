@@ -4,16 +4,20 @@
   box-sizing: border-box;
 }
 
-html, body {
-  height: 100%;
-}
+html { height: 100dvh; }
 
 body {
+  height: 100%;
   display: flex;
   justify-content: center;
   align-items: center;
+  touch-action: none;
 }
 
-canvas.pressed {
-  cursor: grabbing;
+canvas {
+  height: 100%;
+  width: 100%;
+  &.pressed {
+    cursor: grabbing;
+  }
 }
