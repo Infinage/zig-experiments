@@ -5,6 +5,8 @@ const js = zx.client.js;
 
 const optimize_level = @import("builtin").optimize;
 
+/// Given a coordinate, returns the iterations count 
+/// required to escape the bounds.
 fn check(x: f64, y: f64, iterations: usize) usize {
     {
         // Main cardioid test
@@ -80,11 +82,13 @@ pub const Client = struct {
     var scaled_y_end = max_scaled_y;
 
     // Register a max of 2 fingers pressed
-    var pointer_events = [2]?struct{id: i32, x: i32, y: i32} {null, null};
+    const PointerEventType = struct{id: i32, x: i32, y: i32};
+    var pointer_events = [2]? PointerEventType{null, null};
+    var original_pointer_pair: ?[2]PointerEventType = null;
+    var original_boundary: ?struct{sx: f64, ex: f64, sy: f64, ey: f64} = null;
     var pointer_down_cb: js.Callback = undefined;
     var pointer_move_cb: js.Callback = undefined;
     var pointer_up_cb: js.Callback = undefined;
-    var pointer_prev_diff: ?f32 = null;
 
     pub fn attach(allocator: std.mem.Allocator, io: std.Io) void {
         alloc = allocator;
@@ -151,8 +155,41 @@ pub const Client = struct {
         draw();
     }
 
-    /// Only modifies the dimensions, need to seperately call draw()
-    fn zoom(ptr_x: i32, ptr_y: i32, target_h: i32, target_w: i32, zoom_in: bool) void {
+    /// Only modifies the dimensions, need to seperately call draw(). 
+    /// zoom_factor being > 1 implies a zoom out and < 1 implies a zoom in.
+    /// For a wheel - we want to zoom around center slightly shifted towards where
+    /// cursor points at. For a pinch however it is better UX to directly center onto
+    /// the mid point of where the user points at.
+    fn zoom(ptr_x: i32, ptr_y: i32, target_h: i32, target_w: i32, zoom_factor: f64, 
+        zoom_relative: bool) void {
+        // Calculate the new x deltas and y deltas
+        const dx, const dy = blk: {
+            const max_dx = max_scaled_x - min_scaled_x;
+            const max_dy = max_scaled_y - min_scaled_y;
+
+            const delta_x = @min((scaled_x_end - scaled_x_start) * zoom_factor, max_dx);
+            const delta_y = @min((scaled_y_end - scaled_y_start) * zoom_factor, max_dy);
+
+            if (zoom_factor < 1 and (delta_x < 1e-14 or delta_y < 1e-14)) {
+                if (optimize_level == .debug) 
+                    std.log.info("Cannot zoom in further", .{});
+                return;
+            }
+
+            if (zoom_factor > 1 and 
+                @abs(scaled_x_start - min_scaled_x) < 1e-10 and 
+                @abs(scaled_x_end - max_scaled_x) < 1e-10 and 
+                @abs(scaled_y_start - min_scaled_y) < 1e-10 and 
+                @abs(scaled_y_end - max_scaled_y) < 1e-10
+            ) {
+                if (optimize_level == .debug) 
+                    std.log.info("Cannot zoom out further", .{});
+                return; 
+            }
+
+            break :blk .{delta_x, delta_y};
+        };
+
         // Center of the current target dimensions
         const cx = (scaled_x_end + scaled_x_start) / 2;
         const cy = (scaled_y_end + scaled_y_start) / 2;
@@ -164,25 +201,18 @@ pub const Client = struct {
             .{scaled_y_start, scaled_y_end});
 
         // Directly centering to the mouse cursor makes the scroll jumpy
-        const mx_nerfed = cx - ((cx - mx) * 0.25);
-        const my_nerfed = cy - ((cy - my) * 0.25);
-
-        // Calculate the new x deltas and y deltas - we will use 
-        // this to determine the start / end positions.
-        const factor: f64 = if (zoom_in) 0.9 else 1.1;
-        const dy = @min((scaled_y_end - scaled_y_start) * factor, 
-            max_scaled_y - min_scaled_y); // Don't zoom out beyond consts
-        const dx = @min((scaled_x_end - scaled_x_start) * factor, 
-            max_scaled_x - min_scaled_x); // Don't zoom out beyond consts
-
-        // Prevent zoom in beyond a level
-        if ((dy < 1e-14 or dx < 1e-14) and factor < 1) return;
+        const mx_damped = if (zoom_relative) cx - ((cx - mx) * 0.25) else mx;
+        const my_damped = if (zoom_relative) cy - ((cy - my) * 0.25) else my;
 
         // As we zoom in/out we ensure that the start / end remains within consts defined.
-        scaled_x_start = @min(@max(min_scaled_x, mx_nerfed - (dx / 2)), max_scaled_x - dx);
-        scaled_y_start = @min(@max(min_scaled_y, my_nerfed - (dy / 2)), max_scaled_y - dy);
+        scaled_x_start = @min(@max(min_scaled_x, mx_damped - (dx / 2)), max_scaled_x - dx);
+        scaled_y_start = @min(@max(min_scaled_y, my_damped - (dy / 2)), max_scaled_y - dy);
         scaled_x_end = scaled_x_start + dx;
         scaled_y_end = scaled_y_start + dy;
+
+        if (optimize_level == .debug) 
+            std.log.info("Updated boundary (ZOOM): X({}, {}), Y({}, {})", 
+                .{scaled_x_start, scaled_x_end, scaled_y_start, scaled_y_end});
     }
 
     fn onWheel(args: []const js.Value) void {
@@ -193,8 +223,9 @@ pub const Client = struct {
         const target = evt.target().?.as(web.HTMLElement);
         defer target.deinit();
 
+        const zoom_factor: f64 = if (evt.deltaY() < 0) 0.9 else 1.1;
         zoom(evt.clientX(), evt.clientY(), target.clientHeight(), 
-            target.clientWidth(), evt.deltaY() < 0);
+            target.clientWidth(), zoom_factor, true);
 
         draw(); // Redraw the canvas
     }
@@ -208,6 +239,12 @@ pub const Client = struct {
             pointer_events[0] = null;
         } else if (pointer_events[1] != null and pointer_events[1].?.id == ptr_id) {
             pointer_events[1] = null;
+        }
+
+        // Only one pointer still on screen, pinch gesture not relevant anymore
+        if (pointer_events[0] == null or pointer_events[1] == null) {
+            original_pointer_pair = null;
+            original_boundary = null;
         }
 
         if (optimize_level == .debug) {
@@ -240,9 +277,9 @@ pub const Client = struct {
             .{.id = evt.pointerId(), .x = evt.clientX(), .y = evt.clientY()};
 
         if (pointer_events[0] != null and pointer_events[1] != null) {
-            const ptr1 = pointer_events[0].?;
-            const ptr2 = pointer_events[1].?;
-            pointer_prev_diff = calcPointerDiff(ptr1.x, ptr1.y, ptr2.x, ptr2.y);
+            original_pointer_pair = .{ pointer_events[0].?, pointer_events[1].? };
+            original_boundary = .{.sx = scaled_x_start, .ex = scaled_x_end, 
+                .sy = scaled_y_start, .ey = scaled_y_end};
         }
 
         if (optimize_level == .debug) {
@@ -268,59 +305,69 @@ pub const Client = struct {
         evt.preventDefault();
         evt.stopPropagation();
 
-        const target = evt.target().?.as(web.HTMLElement);
-        defer target.deinit();
-
         const width = scaled_x_end - scaled_x_start;
         const height = scaled_y_end - scaled_y_start;
 
         // Both pointers pressed - handle ZOOM
         // MOZ docs: /docs/Web/API/Pointer_events/Pinch_zoom_gestures
-        if (pointer_events[0] != null and pointer_events[1] != null) {
+        if (original_pointer_pair) |original_evt| {
             // Find the event on cache and update with curr 
             const idx: usize = if (pointer_events[0].?.id == evt.pointerId()) 0 else 1;
             pointer_events[idx] = .{.id = evt.pointerId(), .x = evt.clientX(), 
                 .y = evt.clientY()};
 
-            const curr_diff = blk: {
-                const ptr1 = pointer_events[0].?;
-                const ptr2 = pointer_events[1].?;
-                break :blk calcPointerDiff(ptr1.x, ptr1.y, ptr2.x, ptr2.y);
-            };
+            const prev_diff = calcPointerDiff(original_evt[0].x, original_evt[0].y, 
+                original_evt[1].x, original_evt[1].y);
 
-            const mid_x = @divTrunc(pointer_events[0].?.x + pointer_events[1].?.x, 2);
-            const mid_y = @divTrunc(pointer_events[0].?.y + pointer_events[1].?.y, 2);
-            if (@abs(curr_diff - pointer_prev_diff.?) > 1) {
-                zoom(mid_x, mid_y, target.clientHeight(), target.clientWidth(), 
-                    curr_diff > pointer_prev_diff.?);
+            const curr_diff = calcPointerDiff(
+                pointer_events[0].?.x, pointer_events[0].?.y, 
+                pointer_events[1].?.x, pointer_events[1].?.y,
+            );
+
+            if (@abs(curr_diff - prev_diff) > 1) {
+                const mid_x = @divTrunc(original_evt[0].x + original_evt[1].x, 2);
+                const mid_y = @divTrunc(original_evt[0].y + original_evt[1].y, 2);
+                const zoom_factor: f64 = prev_diff / curr_diff;
+
+                // Restore the original boundary before trying to zoom in
+                scaled_x_start = original_boundary.?.sx;
+                scaled_x_end = original_boundary.?.ex;
+                scaled_y_start = original_boundary.?.sy;
+                scaled_y_end = original_boundary.?.ey;
+
+                zoom(mid_x, mid_y, canvas.?.clientHeight(), canvas.?.clientWidth(), 
+                    zoom_factor, false);
 
                 if (optimize_level == .debug) {
-                    std.log.info("ZOOM {s} [{?}, {}] at ({}, {}) - {any}", .{
-                        if (curr_diff > pointer_prev_diff.?) "IN" else "OUT", 
-                        pointer_prev_diff, curr_diff, mid_x, mid_y, pointer_events
+                    std.log.info("ZOOM {s} at ({}, {}) - {any}", .{
+                        if (curr_diff > prev_diff) "IN" else "OUT", 
+                        mid_x, mid_y, pointer_events
                     });
                 }
             }
-
-            pointer_prev_diff = curr_diff;
         }
 
         // Single pointer pressed - handle PAN
         else {
-            const prev_pos = pointer_events[0] orelse pointer_events[1].?;
+            const idx: usize = if (pointer_events[0] != null) 0 else 1;
+            const prev_pos = pointer_events[idx].?;
+            pointer_events[idx] = .{.id = evt.pointerId(), .x = evt.clientX(), 
+                .y = evt.clientY()};
+
             const dx: f64 = @floatFromInt(evt.clientX() - prev_pos.x);
             const dy: f64 = @floatFromInt(evt.clientY() - prev_pos.y);
 
-            const dx_scaled = dx / @as(f64, @floatFromInt(target.clientWidth())) * width;
-            const dy_scaled = dy / @as(f64, @floatFromInt(target.clientHeight())) * height;
+            const dx_scaled = dx / @as(f64, @floatFromInt(canvas.?.clientWidth())) * width;
+            const dy_scaled = dy / @as(f64, @floatFromInt(canvas.?.clientHeight())) * height;
 
             scaled_x_start = @min(@max(scaled_x_start - dx_scaled, min_scaled_x), max_scaled_x - width);
-            scaled_x_end = scaled_x_start + width;
             scaled_y_start = @min(@max(scaled_y_start - dy_scaled, min_scaled_y), max_scaled_y - height);
+
+            scaled_x_end = scaled_x_start + width;
             scaled_y_end = scaled_y_start + height;
 
             if (optimize_level == .debug) {
-                std.log.info("Updated boundary: X({}, {}), Y({}, {})", 
+                std.log.info("Updated boundary (PAN): X({}, {}), Y({}, {})", 
                     .{scaled_x_start, scaled_x_end, scaled_y_start, scaled_y_end});
             }
         } 
@@ -352,6 +399,13 @@ pub const Client = struct {
             w: usize, h: usize, maxIters: usize = 500,
 
             pub fn run(self: @This()) void {
+                // Debounce
+                component_io.sleep(.fromMilliseconds(250), .awake) catch {
+                    if (optimize_level == .debug)
+                        std.log.info("Draw cancelled pre draw", .{});
+                    return;
+                };
+
                 // Double check if we can proceed with filling
                 std.debug.assert(self.h * self.w * 4 == img_buf.len);
 
@@ -361,7 +415,11 @@ pub const Client = struct {
                 // Draw contents to the buf
                 for (0..self.h) |y| {
                     // Cancellation check
-                    std.Io.checkCancel(component_io) catch return;
+                    component_io.checkCancel() catch {
+                        if (optimize_level == .debug)
+                            std.log.info("Draw cancelled mid draw", .{});
+                        return;
+                    };
 
                     for (0..self.w) |x| {
                         const scaled_x = scale(f64, x, self.w, .{scaled_x_start, scaled_x_end});
