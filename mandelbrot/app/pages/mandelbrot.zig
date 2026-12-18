@@ -7,6 +7,20 @@ const optimize_level = @import("builtin").optimize;
 
 /// Fractional escape: https://linas.org/art-gallery/escape/escape.html
 fn escapeTime(x: f64, y: f64, iterations: usize) f64 {
+    {
+        // --- Early exit tests for first paint ---
+        // Main cardioid
+        const t = x - 0.25;
+        const q = (t * t) + (y * y);
+        if (q * (q + t) < 0.25 * y * y)
+            return iterations;
+
+        // Period-2 bulb
+        const C: std.math.Complex(f64) = .init(x, y);
+        if (C.add(.{.re = 1, .im = 0}).squaredMagnitude() < 0.0625)
+            return iterations;
+    }
+
     const C: std.math.Complex(f64) = .init(x, y);
     var old_Z: ?std.math.Complex(f64) = null;
     var Z = C;
@@ -16,12 +30,12 @@ fn escapeTime(x: f64, y: f64, iterations: usize) f64 {
 
         // Check for periodicity every 32nd iteration
         if (iter % 32 == 1) {
-            if (old_Z != null and old_Z.?.im == Z.im and old_Z.?.re == Z.re) {
-                return @floatFromInt(iterations); 
+            if (old_Z != null and std.meta.eql(old_Z.?, Z)) {
+                return iterations; 
             }
             old_Z = Z;
         }
-    } else return @floatFromInt(iterations);
+    } else return iterations;
 
     // Forced iterations to improve precision
     const i_float: f64 = @floatFromInt(iters + 2);
@@ -72,21 +86,16 @@ pub const Client = struct {
     var wheel_cb: js.Callback = undefined;
     var draw_task: ?std.Io.Future(void) = null;
 
-    const min_scaled_x: f64 = -2; 
-    const max_scaled_x: f64 = 0.47;
-    const min_scaled_y: f64 = -1.12; 
-    const max_scaled_y: f64 = 1.12;
-
-    var scaled_x_start = min_scaled_x; 
-    var scaled_x_end = max_scaled_x;
-    var scaled_y_start = min_scaled_y; 
-    var scaled_y_end = max_scaled_y;
+    pub const BoundaryType = struct { x_start: f64, x_end: f64, y_start: f64, y_end: f64, };
+    pub const Bounds: BoundaryType = .{ .x_start = -2, .x_end = 0.47, .y_start = -1.12, .y_end = 1.12 };
+    var boundary: BoundaryType = Bounds;
+    var paint_cache_stat: ?struct{b: BoundaryType, h: u32, w: u32} = null;
 
     // Register a max of 2 fingers pressed
     const PointerEventType = struct{id: i32, x: i32, y: i32};
     var pointer_events = [2]? PointerEventType{null, null};
     var original_pointer_pair: ?[2]PointerEventType = null;
-    var original_boundary: ?struct{sx: f64, ex: f64, sy: f64, ey: f64} = null;
+    var original_boundary: ?BoundaryType = null;
     var pointer_down_cb: js.Callback = undefined;
     var pointer_move_cb: js.Callback = undefined;
     var pointer_up_cb: js.Callback = undefined;
@@ -165,11 +174,11 @@ pub const Client = struct {
         zoom_relative: bool) void {
         // Calculate the new x deltas and y deltas
         const dx, const dy = blk: {
-            const max_dx = max_scaled_x - min_scaled_x;
-            const max_dy = max_scaled_y - min_scaled_y;
+            const max_dx = Bounds.x_end - Bounds.x_start;
+            const max_dy = Bounds.y_end - Bounds.y_start;
 
-            const delta_x = @min((scaled_x_end - scaled_x_start) * zoom_factor, max_dx);
-            const delta_y = @min((scaled_y_end - scaled_y_start) * zoom_factor, max_dy);
+            const delta_x = @min((boundary.x_end - boundary.x_start) * zoom_factor, max_dx);
+            const delta_y = @min((boundary.y_end - boundary.y_start) * zoom_factor, max_dy);
 
             if (zoom_factor < 1 and (delta_x < 1e-14 or delta_y < 1e-14)) {
                 if (optimize_level == .debug) 
@@ -178,10 +187,10 @@ pub const Client = struct {
             }
 
             if (zoom_factor > 1 and 
-                @abs(scaled_x_start - min_scaled_x) < 1e-10 and 
-                @abs(scaled_x_end - max_scaled_x) < 1e-10 and 
-                @abs(scaled_y_start - min_scaled_y) < 1e-10 and 
-                @abs(scaled_y_end - max_scaled_y) < 1e-10
+                @abs(boundary.x_start - Bounds.x_start) < 1e-10 and 
+                @abs(boundary.x_end - Bounds.x_end) < 1e-10 and 
+                @abs(boundary.y_start - Bounds.y_start) < 1e-10 and 
+                @abs(boundary.y_end - Bounds.y_end) < 1e-10
             ) {
                 if (optimize_level == .debug) 
                     std.log.info("Cannot zoom out further", .{});
@@ -192,28 +201,28 @@ pub const Client = struct {
         };
 
         // Center of the current target dimensions
-        const cx = (scaled_x_end + scaled_x_start) / 2;
-        const cy = (scaled_y_end + scaled_y_start) / 2;
+        const cx = (boundary.x_end + boundary.x_start) / 2;
+        const cy = (boundary.y_end + boundary.y_start) / 2;
 
         // Figure out where the mouse was pointing at (relative to translated coordinates)
         const mx = scale(f64, @intCast(ptr_x), @intCast(target_w), 
-            .{scaled_x_start, scaled_x_end});
+            .{boundary.x_start, boundary.x_end});
         const my = scale(f64, @intCast(ptr_y), @intCast(target_h), 
-            .{scaled_y_start, scaled_y_end});
+            .{boundary.y_start, boundary.y_end});
 
         // Directly centering to the mouse cursor makes the scroll jumpy
         const mx_damped = if (zoom_relative) cx - ((cx - mx) * 0.25) else mx;
         const my_damped = if (zoom_relative) cy - ((cy - my) * 0.25) else my;
 
         // As we zoom in/out we ensure that the start / end remains within consts defined.
-        scaled_x_start = @min(@max(min_scaled_x, mx_damped - (dx / 2)), max_scaled_x - dx);
-        scaled_y_start = @min(@max(min_scaled_y, my_damped - (dy / 2)), max_scaled_y - dy);
-        scaled_x_end = scaled_x_start + dx;
-        scaled_y_end = scaled_y_start + dy;
+        boundary.x_start = @min(@max(Bounds.x_start, mx_damped - (dx / 2)), Bounds.x_end - dx);
+        boundary.y_start = @min(@max(Bounds.y_start, my_damped - (dy / 2)), Bounds.y_end - dy);
+        boundary.x_end = boundary.x_start + dx;
+        boundary.y_end = boundary.y_start + dy;
 
         if (optimize_level == .debug) 
             std.log.info("Updated boundary (ZOOM): X({}, {}), Y({}, {})", 
-                .{scaled_x_start, scaled_x_end, scaled_y_start, scaled_y_end});
+                .{boundary.x_start, boundary.x_end, boundary.y_start, boundary.y_end});
     }
 
     fn onWheel(args: []const js.Value) void {
@@ -279,8 +288,7 @@ pub const Client = struct {
 
         if (pointer_events[0] != null and pointer_events[1] != null) {
             original_pointer_pair = .{ pointer_events[0].?, pointer_events[1].? };
-            original_boundary = .{.sx = scaled_x_start, .ex = scaled_x_end, 
-                .sy = scaled_y_start, .ey = scaled_y_end};
+            original_boundary = boundary;
         }
 
         if (optimize_level == .debug) {
@@ -306,8 +314,8 @@ pub const Client = struct {
         evt.preventDefault();
         evt.stopPropagation();
 
-        const width = scaled_x_end - scaled_x_start;
-        const height = scaled_y_end - scaled_y_start;
+        const width = boundary.x_end - boundary.x_start;
+        const height = boundary.y_end - boundary.y_start;
 
         // Both pointers pressed - handle ZOOM
         // MOZ docs: /docs/Web/API/Pointer_events/Pinch_zoom_gestures
@@ -331,10 +339,7 @@ pub const Client = struct {
                 const zoom_factor: f64 = prev_diff / curr_diff;
 
                 // Restore the original boundary before trying to zoom in
-                scaled_x_start = original_boundary.?.sx;
-                scaled_x_end = original_boundary.?.ex;
-                scaled_y_start = original_boundary.?.sy;
-                scaled_y_end = original_boundary.?.ey;
+                boundary = original_boundary.?;
 
                 zoom(mid_x, mid_y, canvas.?.clientHeight(), canvas.?.clientWidth(), 
                     zoom_factor, false);
@@ -361,15 +366,15 @@ pub const Client = struct {
             const dx_scaled = dx / @as(f64, @floatFromInt(canvas.?.clientWidth())) * width;
             const dy_scaled = dy / @as(f64, @floatFromInt(canvas.?.clientHeight())) * height;
 
-            scaled_x_start = @min(@max(scaled_x_start - dx_scaled, min_scaled_x), max_scaled_x - width);
-            scaled_y_start = @min(@max(scaled_y_start - dy_scaled, min_scaled_y), max_scaled_y - height);
+            boundary.x_start = @min(@max(boundary.x_start - dx_scaled, Bounds.x_start), Bounds.x_end - width);
+            boundary.y_start = @min(@max(boundary.y_start - dy_scaled, Bounds.y_start), Bounds.y_end - height);
 
-            scaled_x_end = scaled_x_start + width;
-            scaled_y_end = scaled_y_start + height;
+            boundary.x_end = boundary.x_start + width;
+            boundary.y_end = boundary.y_start + height;
 
             if (optimize_level == .debug) {
                 std.log.info("Updated boundary (PAN): X({}, {}), Y({}, {})", 
-                    .{scaled_x_start, scaled_x_end, scaled_y_start, scaled_y_end});
+                    .{boundary.x_start, boundary.x_end, boundary.y_start, boundary.y_end});
             }
         } 
 
@@ -383,6 +388,7 @@ pub const Client = struct {
         canvas.?.setHeight(height);
         canvas.?.setWidth(width);
         img_buf = alloc.realloc(img_buf, 4 * height * width) catch @panic("OOM");
+        paint_cache_stat = null; // canvas is cleared and must be redrawn
         if (optimize_level == .debug) {
             std.log.info("Canvas resized: {}, {}", .{height, width});
         }
@@ -406,17 +412,53 @@ pub const Client = struct {
         const bf2 = @as(f64, @floatFromInt(b2));
 
         return .{
-            @intFromFloat(std.math.lerp(rf1, rf2, t)),
-            @intFromFloat(std.math.lerp(gf1, gf2, t)),
-            @intFromFloat(std.math.lerp(bf1, bf2, t)),
+            @trunc(std.math.lerp(rf1, rf2, t)),
+            @trunc(std.math.lerp(gf1, gf2, t)),
+            @trunc(std.math.lerp(bf1, bf2, t)),
         };
+    }
+
+    /// Given scaled x and y (wrt. absolute imag plane), checks if the 
+    /// coord is availble already from the snapshot. If yes retreives 
+    /// the color from the imgBuffer.
+    fn checkPaintCache(sx: f64, sy: f64, paint_cache: []const u8) ?struct{u8, u8, u8} {
+        if (paint_cache_stat == null) return null;
+
+        const st = paint_cache_stat.?;
+        const dx = (st.b.x_end - st.b.x_start) / @as(f64, @floatFromInt(st.w));
+        const dy = (st.b.y_end - st.b.y_start) / @as(f64, @floatFromInt(st.h));
+
+        // Not inside prev snapshot
+        if (sx < st.b.x_start or sx > st.b.x_end or 
+            sy < st.b.y_start or sy > st.b.y_end) return null;
+
+        const idx = blk: {
+            // Relative from the previous boundary
+            const x_rel = (sx - st.b.x_start) / dx;
+            const y_rel = (sy - st.b.y_start) / dy;
+
+            const x_rel_round = @round(x_rel);
+            const y_rel_round = @round(y_rel);
+
+            // Check that the rel offsets be as close to an integer as possible
+            if (@abs(x_rel - x_rel_round) > 0.01 or
+                @abs(y_rel - y_rel_round) > 0.01) return null;
+
+            const x: usize = @intFromFloat(x_rel_round);
+            const y: usize = @intFromFloat(y_rel_round);
+            if (x >= st.w or y >= st.h) return null;
+
+            break :blk (y * st.w * 4) + (x * 4);
+        };
+
+        return .{paint_cache[idx], paint_cache[idx+1], paint_cache[idx+2]};
     }
 
     fn draw() void {
         cancelDraw(); // Cancel pending draws before proceeding
 
         const C = struct {
-            w: usize, h: usize, max_iters: usize = 1000,
+            w: usize, h: usize, max_iters: usize = 500,
 
             pub fn run(self: @This()) void {
                 // Debounce
@@ -432,6 +474,14 @@ pub const Client = struct {
                 // Performance check
                 const before = std.Io.Clock.Timestamp.now(component_io, .awake);
 
+                // Fetch the cache from prev paint if available
+                var from_cache: usize = 0;
+                const paint_cache = blk: {
+                    if (paint_cache_stat == null) break :blk &.{};
+                    break :blk alloc.dupe(u8, img_buf) catch &.{};
+                };
+                defer alloc.free(paint_cache);
+
                 // Draw contents to the buf
                 for (0..self.h) |y| {
                     // Cancellation check
@@ -442,25 +492,29 @@ pub const Client = struct {
                     };
 
                     // Y in terms of the boundaries we are zoomed in at
-                    const scaled_y = scale(f64, y, self.h, .{scaled_y_start, 
-                        scaled_y_end});
+                    const scaled_y = scale(f64, y, self.h, .{boundary.y_start, 
+                        boundary.y_end});
 
                     for (0..self.w) |x| {
-                        const scaled_x = scale(f64, x, self.w, .{scaled_x_start, 
-                            scaled_x_end});
+                        const scaled_x = scale(f64, x, self.w, .{boundary.x_start, 
+                            boundary.x_end});
 
                         const color = blk: {
+                            if (checkPaintCache(scaled_x, scaled_y, paint_cache)) |c| {
+                                from_cache += 1;
+                                break :blk c;
+                            }
                             const mu = escapeTime(scaled_x, scaled_y, self.max_iters);
                             const max_i_f: f64 = @floatFromInt(self.max_iters);
                             const mu_clamped = std.math.clamp(mu, 0, max_i_f);
-                            const idx: usize = @intFromFloat(mu_clamped);
+                            const idx: usize = @trunc(mu_clamped);
 
                             const c1 = if (idx == 0 or idx == self.max_iters) 
                                 .{0, 0, 0} else Pallete[idx % Pallete.len];
                             const c2 = if (idx + 1 == self.max_iters) 
                                 .{0, 0, 0} else Pallete[(idx + 1) % Pallete.len];
 
-                            const t = mu_clamped - @trunc(mu_clamped);
+                            const t = std.math.modf(mu_clamped).fpart;
                             break :blk lerp(c1, c2, t);
                         };
 
@@ -474,12 +528,16 @@ pub const Client = struct {
                 const img = web.ImageData.new4(img_buf, self.w, self.h, null);
                 defer img.deinit();
                 ctx.?.putImageData(img, 0, 0);
+                paint_cache_stat = .{.b = boundary, .h = self.h, .w = self.w};
 
                 // Log the time taken
                 if (optimize_level == .debug) {
                     const after = std.Io.Clock.Timestamp.untilNow(before, component_io);
                     const elapsed = after.raw.toSeconds();
-                    std.log.info("Compute finished in {} seconds", .{elapsed});
+                    const tot_f: f64 = @floatFromInt(self.h * self.w);
+                    const from_cache_f: f64 = @floatFromInt(from_cache);
+                    std.log.info("Compute finished in {} seconds [Cache hit: {d:.2}%]", 
+                        .{elapsed, from_cache_f / tot_f * 100});
                 }
             }
         };
