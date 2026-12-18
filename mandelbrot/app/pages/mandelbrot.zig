@@ -5,31 +5,32 @@ const js = zx.client.js;
 
 const optimize_level = @import("builtin").optimize;
 
-/// Given a coordinate, returns the iterations count 
-/// required to escape the bounds.
-fn check(x: f64, y: f64, iterations: usize) usize {
-    {
-        // Main cardioid test
-        const t = x - 0.25;
-        const q = (t * t) + (y * y);
-        if (q * (q + x) < 0.25 * y * y) return iterations;
-    }
+/// Fractional escape: https://linas.org/art-gallery/escape/escape.html
+fn escapeTime(x: f64, y: f64, iterations: usize) f64 {
+    const C: std.math.Complex(f64) = .init(x, y);
+    var old_Z: ?std.math.Complex(f64) = null;
+    var Z = C;
+    const iters = for (0..iterations) |iter| {
+        Z = Z.mul(Z).add(C);
+        if (Z.squaredMagnitude() >= 4.0) break iter;
 
-    {
-        // Period-2 bulb test
-        if ((x + 1.0) * (x + 1.0) + y * y < 0.0625)
-            return iterations;
-    }
+        // Check for periodicity every 32nd iteration
+        if (iter % 32 == 1) {
+            if (old_Z != null and old_Z.?.im == Z.im and old_Z.?.re == Z.re) {
+                return @floatFromInt(iterations); 
+            }
+            old_Z = Z;
+        }
+    } else return @floatFromInt(iterations);
 
-    {
-        // Regular
-        const C: std.math.Complex(f64) = .init(x, y);
-        var Z = C;
-        return for (0..iterations) |iter| {
-            if (Z.squaredMagnitude() >= 4.0) break iter;
-            Z = Z.mul(Z).add(C);
-        } else iterations;
-    }
+    // Forced iterations to improve precision
+    const i_float: f64 = @floatFromInt(iters + 2);
+    Z = Z.mul(Z).add(C);
+    Z = Z.mul(Z).add(C);
+
+    // mu = m + frac = n + 1 - ln (ln |Z(n)|) / ln 2
+    const ln_ln_mod = @log(@log(Z.magnitude()));
+    return i_float - ln_ln_mod / std.math.ln2;
 }
 
 /// Asserts that between.@"0" < between.@"1"
@@ -392,11 +393,30 @@ pub const Client = struct {
         draw_task = null;
     }
 
+    fn lerp(c1: struct{u8, u8, u8}, c2: struct{u8, u8, u8}, t: f64) struct {u8, u8, u8} {
+        const r1, const g1, const b1 = c1;
+        const r2, const g2, const b2 = c2;
+
+        const rf1 = @as(f64, @floatFromInt(r1));
+        const gf1 = @as(f64, @floatFromInt(g1));
+        const bf1 = @as(f64, @floatFromInt(b1));
+
+        const rf2 = @as(f64, @floatFromInt(r2));
+        const gf2 = @as(f64, @floatFromInt(g2));
+        const bf2 = @as(f64, @floatFromInt(b2));
+
+        return .{
+            @intFromFloat(std.math.lerp(rf1, rf2, t)),
+            @intFromFloat(std.math.lerp(gf1, gf2, t)),
+            @intFromFloat(std.math.lerp(bf1, bf2, t)),
+        };
+    }
+
     fn draw() void {
         cancelDraw(); // Cancel pending draws before proceeding
 
         const C = struct {
-            w: usize, h: usize, maxIters: usize = 500,
+            w: usize, h: usize, max_iters: usize = 1000,
 
             pub fn run(self: @This()) void {
                 // Debounce
@@ -421,15 +441,32 @@ pub const Client = struct {
                         return;
                     };
 
+                    // Y in terms of the boundaries we are zoomed in at
+                    const scaled_y = scale(f64, y, self.h, .{scaled_y_start, 
+                        scaled_y_end});
+
                     for (0..self.w) |x| {
-                        const scaled_x = scale(f64, x, self.w, .{scaled_x_start, scaled_x_end});
-                        const scaled_y = scale(f64, y, self.h, .{scaled_y_start, scaled_y_end});
-                        const iters = check(scaled_x, scaled_y, self.maxIters);
-                        const c = Pallete[iters % Pallete.len];
+                        const scaled_x = scale(f64, x, self.w, .{scaled_x_start, 
+                            scaled_x_end});
+
+                        const color = blk: {
+                            const mu = escapeTime(scaled_x, scaled_y, self.max_iters);
+                            const max_i_f: f64 = @floatFromInt(self.max_iters);
+                            const mu_clamped = std.math.clamp(mu, 0, max_i_f);
+                            const idx: usize = @intFromFloat(mu_clamped);
+
+                            const c1 = if (idx == 0 or idx == self.max_iters) 
+                                .{0, 0, 0} else Pallete[idx % Pallete.len];
+                            const c2 = if (idx + 1 == self.max_iters) 
+                                .{0, 0, 0} else Pallete[(idx + 1) % Pallete.len];
+
+                            const t = mu_clamped - @trunc(mu_clamped);
+                            break :blk lerp(c1, c2, t);
+                        };
+
                         const i = (y * self.w * 4) + (x * 4);
                         img_buf[i], img_buf[i+1], img_buf[i+2], img_buf[i+3] = 
-                            if (iters <= 0 or iters >= self.maxIters) .{0, 0, 0, 255}
-                            else .{c.@"0", c.@"1", c.@"2", 255};
+                            .{color.@"0", color.@"1", color.@"2", 255};
                     }
                 }
 
