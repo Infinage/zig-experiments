@@ -89,7 +89,7 @@ pub const Client = struct {
     pub const BoundaryType = struct { x_start: f64, x_end: f64, y_start: f64, y_end: f64, };
     pub const Bounds: BoundaryType = .{ .x_start = -2, .x_end = 0.47, .y_start = -1.12, .y_end = 1.12 };
     var boundary: BoundaryType = Bounds;
-    var paint_cache_stat: ?struct{b: BoundaryType, h: u32, w: u32} = null;
+    var paint_cache: ?struct{b: BoundaryType, h: u32, w: u32, buf: []const u8} = null;
 
     // Register a max of 2 fingers pressed
     const PointerEventType = struct{id: i32, x: i32, y: i32};
@@ -125,6 +125,7 @@ pub const Client = struct {
         ctx.?.deinit();
         canvas.?.deinit();
         alloc.free(img_buf);
+        if (paint_cache) |c| alloc.free(c.buf);
     }
 
     fn mount(_: []const js.Value) void {
@@ -136,6 +137,55 @@ pub const Client = struct {
             break :blk eles.item(0).?.as(web.HTMLCanvasElement);
         };
         ctx = web.context2d(canvas.?);
+
+        // try reading from url hash and set location if found
+        const requested_boundary = blk: {
+            const hash = web.window().location().hash(alloc) catch "";
+            defer alloc.free(hash);
+
+            var req = std.mem.zeroes(BoundaryType);
+            var iter = std.mem.splitScalar(u8, hash[1..], ',');
+
+            while (iter.next()) |pair| {
+                const key, const val = std.mem.cutScalar(u8, pair, '=') orelse break;
+                const valf = std.fmt.parseFloat(f64, val) catch break;
+                if (std.mem.eql(u8, key, "xs")) {
+                    if (req.x_start != 0) break;
+                    req.x_start = valf;
+                } else if (std.mem.eql(u8, key, "xe")) {
+                    if (req.x_end != 0) break;
+                    req.x_end = valf;
+                } else if (std.mem.eql(u8, key, "ys")) {
+                    if (req.y_start != 0) break;
+                    req.y_start = valf;
+                } else if (std.mem.eql(u8, key, "ye")) {
+                    if (req.y_end != 0) break;
+                    req.y_end = valf;
+                }
+            } 
+
+            // Bounds check
+            else inline for (@typeInfo(BoundaryType).@"struct".field_names) |fname| {
+                const valf = @field(req, fname);
+                const boundf = @field(Bounds, fname);
+                const cmp = std.math.order(valf, boundf);
+                const within_max_bounds = cmp == .eq or cmp == (
+                    if (comptime std.mem.endsWith(u8, fname, "_start")) .gt
+                    else .lt
+                );
+                if (valf == 0 or !within_max_bounds) break;
+            }
+
+            // Ensure we don't have very tiny range
+            else if (@abs(req.x_end - req.x_start) > 1e-14 
+                and @abs(req.y_end - req.y_start) > 1e-14) break :blk req;
+
+            // Return null on while loop breaking
+            break :blk null;
+        };
+
+        // If boundary is set from url use it
+        if (requested_boundary) |b| boundary = b;
 
         // Resize and first paint on init
         resize();
@@ -388,15 +438,10 @@ pub const Client = struct {
         canvas.?.setHeight(height);
         canvas.?.setWidth(width);
         img_buf = alloc.realloc(img_buf, 4 * height * width) catch @panic("OOM");
-        paint_cache_stat = null; // canvas is cleared and must be redrawn
+        paint_cache = null; // canvas is cleared and must be redrawn
         if (optimize_level == .debug) {
             std.log.info("Canvas resized: {}, {}", .{height, width});
         }
-    }
-
-    fn cancelDraw() void {
-        if (draw_task) |*task| task.cancel(component_io);
-        draw_task = null;
     }
 
     fn lerp(c1: struct{u8, u8, u8}, c2: struct{u8, u8, u8}, t: f64) struct {u8, u8, u8} {
@@ -421,21 +466,21 @@ pub const Client = struct {
     /// Given scaled x and y (wrt. absolute imag plane), checks if the 
     /// coord is availble already from the snapshot. If yes retreives 
     /// the color from the imgBuffer.
-    fn checkPaintCache(sx: f64, sy: f64, paint_cache: []const u8) ?struct{u8, u8, u8} {
-        if (paint_cache_stat == null) return null;
+    fn checkPaintCache(sx: f64, sy: f64) ?struct{u8, u8, u8} {
+        if (paint_cache == null) return null;
 
-        const st = paint_cache_stat.?;
-        const dx = (st.b.x_end - st.b.x_start) / @as(f64, @floatFromInt(st.w));
-        const dy = (st.b.y_end - st.b.y_start) / @as(f64, @floatFromInt(st.h));
+        const cache = paint_cache.?;
+        const dx = (cache.b.x_end - cache.b.x_start) / @as(f64, @floatFromInt(cache.w));
+        const dy = (cache.b.y_end - cache.b.y_start) / @as(f64, @floatFromInt(cache.h));
 
         // Not inside prev snapshot
-        if (sx < st.b.x_start or sx > st.b.x_end or 
-            sy < st.b.y_start or sy > st.b.y_end) return null;
+        if (sx < cache.b.x_start or sx > cache.b.x_end or 
+            sy < cache.b.y_start or sy > cache.b.y_end) return null;
 
         const idx = blk: {
             // Relative from the previous boundary
-            const x_rel = (sx - st.b.x_start) / dx;
-            const y_rel = (sy - st.b.y_start) / dy;
+            const x_rel = (sx - cache.b.x_start) / dx;
+            const y_rel = (sy - cache.b.y_start) / dy;
 
             const x_rel_round = @round(x_rel);
             const y_rel_round = @round(y_rel);
@@ -446,99 +491,166 @@ pub const Client = struct {
 
             const x: usize = @intFromFloat(x_rel_round);
             const y: usize = @intFromFloat(y_rel_round);
-            if (x >= st.w or y >= st.h) return null;
+            if (x >= cache.w or y >= cache.h) return null;
 
-            break :blk (y * st.w * 4) + (x * 4);
+            break :blk (y * cache.w * 4) + (x * 4);
         };
 
-        return .{paint_cache[idx], paint_cache[idx+1], paint_cache[idx+2]};
+        return .{cache.buf[idx], cache.buf[idx+1], cache.buf[idx+2]};
+    }
+
+    /// Blocks until the running task completes and unsets itself.
+    /// If there was another cancelDraw our sleep would be interuptted
+    /// at which point we know there is a new draw request, we can drop 
+    /// the current one and let the new one handle things.
+    fn cancelDraw() !void {
+        while (draw_task) |*task| {
+            task.cancel(component_io);
+            try component_io.sleep(.fromMicroseconds(10), .real);
+        }
     }
 
     fn draw() void {
-        cancelDraw(); // Cancel pending draws before proceeding
+         // Cancel pending draws before proceeding
+        cancelDraw() catch return;
+
+        // On success lets update the url params with dimensions
+        const hash = alloc.print("xs={},xe={},ys={},ye={}", .{boundary.x_start, 
+            boundary.x_end, boundary.y_start, boundary.y_end}) catch "";
+        defer alloc.free(hash);
+        web.window().location().setHash(hash);
 
         const C = struct {
-            w: usize, h: usize, max_iters: usize = 500,
+            w: usize, h: usize, max_iters: usize = 10000,
 
             pub fn run(self: @This()) void {
-                // Debounce
-                component_io.sleep(.fromMilliseconds(250), .awake) catch {
-                    if (optimize_level == .debug)
-                        std.log.info("Draw cancelled pre draw", .{});
-                    return;
-                };
+                defer draw_task = null; // remove its own reference as done
 
                 // Double check if we can proceed with filling
                 std.debug.assert(self.h * self.w * 4 == img_buf.len);
 
-                // Performance check
-                const before = std.Io.Clock.Timestamp.now(component_io, .awake);
+                // iter_stat is used to deterime how frequently we 
+                // should do the cancellation check.
+                var iter_stat: struct {tot: f64, count: usize} = .{.tot = 0, .count = 0};
 
-                // Fetch the cache from prev paint if available
-                var from_cache: usize = 0;
-                const paint_cache = blk: {
-                    if (paint_cache_stat == null) break :blk &.{};
-                    break :blk alloc.dupe(u8, img_buf) catch &.{};
-                };
-                defer alloc.free(paint_cache);
+                // Progressive enhancement
+                inline for ([_]usize {16, 8, 4, 2, 1}, 1..) |stride, phase| {
+                    if (stride % 2 != 0 and stride != 1 and phase > 0) {
+                        @compileError("Stride MUST be a multiple of 2; phase MUST be > 0");
+                    }
 
-                // Draw contents to the buf
-                for (0..self.h) |y| {
-                    // Cancellation check
-                    component_io.checkCancel() catch {
-                        if (optimize_level == .debug)
-                            std.log.info("Draw cancelled mid draw", .{});
-                        return;
-                    };
+                    // Performance timer & statistics. 
+                    var from_cache: usize = 0;
+                    const before = std.Io.Clock.Timestamp.now(component_io, .awake);
 
-                    // Y in terms of the boundaries we are zoomed in at
-                    const scaled_y = scale(f64, y, self.h, .{boundary.y_start, 
-                        boundary.y_end});
+                    var y: usize = 0;
+                    while (y < self.h): (y += stride) {
+                        // Y in terms of the boundaries we are zoomed in at
+                        const scaled_y = scale(f64, y, self.h, .{boundary.y_start, 
+                            boundary.y_end});
 
-                    for (0..self.w) |x| {
-                        const scaled_x = scale(f64, x, self.w, .{boundary.x_start, 
-                            boundary.x_end});
+                        var x: usize = 0;
+                        while (x < self.w): (x += stride) {
+                            const scaled_x = scale(f64, x, self.w, .{boundary.x_start, 
+                                boundary.x_end});
 
-                        const color = blk: {
-                            if (checkPaintCache(scaled_x, scaled_y, paint_cache)) |c| {
-                                from_cache += 1;
-                                break :blk c;
+                            const color = blk: {
+                                const prev_stride = stride * 2;
+                                if (phase > 1 and x % prev_stride == 0 and 
+                                    y % prev_stride == 0) {
+                                    const idx = (y * self.w * 4) + (x * 4);
+                                    break :blk .{img_buf[idx], img_buf[idx+1], 
+                                        img_buf[idx+2]};
+                                }
+
+                                if (checkPaintCache(scaled_x, scaled_y)) |c| {
+                                    from_cache += 1;
+                                    break :blk c;
+                                }
+
+                                const mu = escapeTime(scaled_x, scaled_y, self.max_iters);
+                                if (phase == 1) {
+                                    iter_stat.tot += mu; 
+                                    iter_stat.count += 1;
+                                }
+                                
+                                const max_i_f: f64 = @floatFromInt(self.max_iters);
+                                const mu_clamped = std.math.clamp(mu, 0, max_i_f);
+                                const idx: usize = @trunc(mu_clamped);
+
+                                const c1 = if (idx == 0 or idx == self.max_iters) 
+                                    .{0, 0, 0} else Pallete[idx % Pallete.len];
+                                const c2 = if (idx + 1 == self.max_iters) 
+                                    .{0, 0, 0} else Pallete[(idx + 1) % Pallete.len];
+
+                                const t = std.math.modf(mu_clamped).fpart;
+                                break :blk lerp(c1, c2, t);
+                            };
+
+                            // Extrapolate color for the window
+                            inline for (0..stride) |dx| {
+                                if (x + dx >= self.w) break;
+                                inline for (0..stride) |dy| {
+                                    if (y + dy >= self.h) break;
+                                    const i = ((y + dy) * self.w * 4) + ((x + dx) * 4);
+                                    img_buf[i], img_buf[i+1], img_buf[i+2], img_buf[i+3] = 
+                                        .{color.@"0", color.@"1", color.@"2", 255};
+                                }
                             }
-                            const mu = escapeTime(scaled_x, scaled_y, self.max_iters);
-                            const max_i_f: f64 = @floatFromInt(self.max_iters);
-                            const mu_clamped = std.math.clamp(mu, 0, max_i_f);
-                            const idx: usize = @trunc(mu_clamped);
 
-                            const c1 = if (idx == 0 or idx == self.max_iters) 
-                                .{0, 0, 0} else Pallete[idx % Pallete.len];
-                            const c2 = if (idx + 1 == self.max_iters) 
-                                .{0, 0, 0} else Pallete[(idx + 1) % Pallete.len];
+                            // Cancellation check - for smaller strides / region
+                            // sampled with more avg iteration count must be 
+                            // checked more frequently. This is done to make the UI
+                            // block as little as possible.
+                            //
+                            // This is a trade off, the more freq we check more responsive
+                            // the UI would be, at the same time it could slow down 
+                            // time for compute.
+                            const idx = (y * self.w * 4) + (x * 4);
+                            const avg_mu: f64 = 
+                                if (phase == 1) 100 else iter_stat.tot / iter_stat.count;
+                            const factor: f64 = @max(1, avg_mu / 100) * (phase + 1);
+                            const thresh: usize = img_buf.len / @as(usize, @trunc(factor));
+                            if (idx % thresh == 0 or idx + 4 == img_buf.len - 1) {
+                                component_io.sleep(.fromMicroseconds(10), .real) catch {
+                                    if (optimize_level == .debug)
+                                        std.log.info("Draw cancelled midway", .{});
+                                    return;
+                                };
+                            }
 
-                            const t = std.math.modf(mu_clamped).fpart;
-                            break :blk lerp(c1, c2, t);
-                        };
+                            if (optimize_level == .debug and idx == 0) {
+                                std.log.info("Phase #{} cancel check done every {} " ++
+                                    "pixels [avg mu: {d:.5}]", .{phase, thresh / 4, avg_mu});
+                            }
+                        }
+                    }
 
-                        const i = (y * self.w * 4) + (x * 4);
-                        img_buf[i], img_buf[i+1], img_buf[i+2], img_buf[i+3] = 
-                            .{color.@"0", color.@"1", color.@"2", 255};
+                    // Paint onto canvas
+                    const img = web.ImageData.new4(img_buf, self.w, self.h, null);
+                    defer img.deinit();
+                    ctx.?.putImageData(img, 0, 0);
+
+                    // Log the time taken to complete the phase
+                    if (optimize_level == .debug) {
+                        const after = std.Io.Clock.Timestamp.untilNow(before, component_io);
+                        const elapsed = after.raw.toSeconds();
+                        const tot_f: f64 = @floatFromInt(self.h * self.w);
+                        const from_cache_f: f64 = @floatFromInt(from_cache);
+                        std.log.info("Phase #{} compute finished in {} seconds " ++
+                            "[Cache hit: {d:.2}%]", .{phase, elapsed, 
+                                from_cache_f / tot_f * 100});
                     }
                 }
 
-                // Paint onto canvas
-                const img = web.ImageData.new4(img_buf, self.w, self.h, null);
-                defer img.deinit();
-                ctx.?.putImageData(img, 0, 0);
-                paint_cache_stat = .{.b = boundary, .h = self.h, .w = self.w};
-
-                // Log the time taken
-                if (optimize_level == .debug) {
-                    const after = std.Io.Clock.Timestamp.untilNow(before, component_io);
-                    const elapsed = after.raw.toSeconds();
-                    const tot_f: f64 = @floatFromInt(self.h * self.w);
-                    const from_cache_f: f64 = @floatFromInt(from_cache);
-                    std.log.info("Compute finished in {} seconds [Cache hit: {d:.2}%]", 
-                        .{elapsed, from_cache_f / tot_f * 100});
-                }
+                // Cache the value after a full paint only (all phases done)
+                const cached = alloc.dupe(u8, img_buf) catch {
+                    std.log.err("Failed to cache canvas buffer, OOM", .{});
+                    return;
+                };
+                if (paint_cache) |c| alloc.free(c.buf);
+                paint_cache = .{.b = boundary, .h = self.h, .w = self.w, .buf = cached};
+                if (optimize_level == .debug) std.log.info("Cache persisted", .{});
             }
         };
 
